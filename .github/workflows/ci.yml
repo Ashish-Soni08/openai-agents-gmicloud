@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Test & Lint (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Pyright type check
+        run: pyright
+
+      - name: Mypy type check
+        run: mypy src/openai_agents_gmicloud scripts/verify_live.py
+
+      - name: Pytest suite
+        run: pytest -v
+
+  wheel-smoke:
+    name: Clean Wheel Install Smoke Test
+    runs-on: ubuntu-latest
+    needs: quality
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check --strict dist/*
+
+      - name: Install wheel in isolated environment
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --upgrade pip
+          /tmp/smoke-venv/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/smoke-venv/bin/python - <<'PY'
+          from pathlib import Path
+          import openai_agents_gmicloud as pkg
+          from openai_agents_gmicloud import (
+              GMICloudConfig,
+              GMICloudModelProvider,
+              GMIRouterModel,
+              __version__,
+          )
+
+          assert __version__ == "0.1.0"
+          pkg_dir = Path(pkg.__file__).resolve().parent
+          assert (pkg_dir / "py.typed").is_file()
+          cfg = GMICloudConfig(api_key="test-key-smoke-123456")
+          provider = GMICloudModelProvider(config=cfg)
+          router = provider.get_model("autoroute:cost")
+          assert isinstance(router, GMIRouterModel)
+          assert router.mode == "cost"
+          print("Clean wheel smoke check passed:", __version__)
+          PY

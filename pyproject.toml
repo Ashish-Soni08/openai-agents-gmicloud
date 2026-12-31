@@ -1,0 +1,102 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openai-agents-gmicloud"
+version = "0.1.0"
+description = "OpenAI Agents SDK provider for GMI Cloud Inference Engine and GMI Router (/autoroute)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+  { name = "Ashish Soni" },
+]
+keywords = [
+  "openai-agents",
+  "gmi-cloud",
+  "gmicloud",
+  "gmi-router",
+  "autoroute",
+  "ai-agents",
+  "llm",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Typing :: Typed",
+]
+dependencies = [
+  "httpx>=0.27.0",
+  "openai>=1.60.0",
+  "openai-agents>=0.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2.2",
+  "mypy>=1.14.0",
+  "pyright>=1.1.390",
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+  "ruff>=0.8.0",
+  "twine>=6.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Ashish-Soni08/openai-agents-gmicloud"
+Repository = "https://github.com/Ashish-Soni08/openai-agents-gmicloud"
+Issues = "https://github.com/Ashish-Soni08/openai-agents-gmicloud/issues"
+Changelog = "https://github.com/Ashish-Soni08/openai-agents-gmicloud/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openai_agents_gmicloud"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "src/openai_agents_gmicloud",
+  "tests",
+  "examples",
+  "scripts",
+  "README.md",
+  "CHANGELOG.md",
+  "LICENSE",
+  "pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 96
+src = ["src", "tests", "examples", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["src", "tests", "scripts"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+files = ["src/openai_agents_gmicloud", "scripts/verify_live.py"]
+
+[[tool.mypy.overrides]]
+module = ["agents.*", "openai.*"]
+ignore_missing_imports = true
