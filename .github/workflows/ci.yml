@@ -69,6 +69,8 @@ jobs:
           /tmp/smoke-venv/bin/pip install dist/*.whl
           cd /tmp
           /tmp/smoke-venv/bin/python - <<'PY'
+          import os
+          import tomllib
           from pathlib import Path
           import openai_agents_gmicloud as pkg
           from openai_agents_gmicloud import (
@@ -78,7 +80,12 @@ jobs:
               __version__,
           )
 
-          assert __version__ == "0.1.0"
+          pyproject_path = Path(os.environ["GITHUB_WORKSPACE"]) / "pyproject.toml"
+          with pyproject_path.open("rb") as f:
+              expected_version = tomllib.load(f)["project"]["version"]
+          assert __version__ == expected_version, (
+              f"Expected __version__={expected_version!r}, got {__version__!r}"
+          )
           pkg_dir = Path(pkg.__file__).resolve().parent
           assert (pkg_dir / "py.typed").is_file()
           cfg = GMICloudConfig(api_key="test-key-smoke-123456")

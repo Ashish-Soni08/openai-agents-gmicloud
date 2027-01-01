@@ -7,7 +7,7 @@ Standalone [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/) p
 - **`GMICloudModelProvider`**: Drop-in `ModelProvider` for `RunConfig(model_provider=GMICloudModelProvider())`. Resolves any GMI Cloud Inference Engine model ID (with or without a `gmicloud/` prefix) and routes `autoroute`, `autoroute:cost`, `autoroute:balanced`, and `autoroute:quality` directly to `GMIRouterModel`.
 - **`GMIRouterModel`**: Implements the OpenAI Agents SDK `Model` interface (`get_response` and SSE `stream_response`) against GMI Router `POST /autoroute`, capturing `GMIRoutingMetadata` (`selected_model`, `task_type`, `selected_mode`, `fallback_models`, `recommendation_id`) with `X-Recommendation-ID` header fallback and optional `on_routing_metadata` callbacks.
 - **`list_models()`**: Lists available Inference Engine models with strict UTF-8 and JSON validation.
-- **Credential-safe error handling**: Validates header values and base URLs up front, disables redirects on direct HTTP calls, caps error body reads at 64 KiB, and scrubs API keys and Bearer tokens from mapped exceptions and tracebacks.
+- **Credential-safe error handling**: Validates header values and base URLs up front, disables HTTP redirects across all default clients (and requires `follow_redirects=False` on custom `http_client` instances), caps non-2xx error body reads at 64 KiB, and scrubs API keys, organization IDs, and Bearer tokens from mapped exceptions and tracebacks.
 
 ## Installation
 
@@ -185,7 +185,13 @@ asyncio.run(main())
 | Streaming (`Runner.run_streamed`) | Supported | Supported |
 | Function tools & handoffs | Supported | Not supported (raises `GMIValidationError`) |
 | Structured output schemas | Supported | Not supported (raises `GMIValidationError`) |
+| `ModelSettings` (`temperature`, `max_tokens`, `top_p`, etc.) | Supported | Unsupported generation fields raise `GMIValidationError`; `timeout`, `extra_headers`, and `extra_body` are honored |
 | Responses server state (`conversation_id`, `previous_response_id`, `prompt`) | Not supported | Not supported (raises `GMIValidationError`) |
+
+**Lifecycle & `ModelSettings` notes:**
+
+- `GMIRouterModel` only sends `messages`, `mode`, `stream`, and caller-supplied `ModelSettings.extra_body` fields to `POST /autoroute`, while honoring `ModelSettings.timeout`, non-reserved `ModelSettings.extra_headers`, and runner-managed `retry` / `preserve_raw_usage`. Unsupported generation parameters raise `GMIValidationError` instead of being silently ignored, and streamed `Response` objects leave `temperature`, `top_p`, and `reasoning` as `None`.
+- `create_gmi_model()` returns a closeable `GMIChatCompletionsModel` or `GMIRouterModel` (`async with create_gmi_model(...) as model:` or `await model.aclose()`). Owned HTTP pools automatically rebind to the active event loop across repeated `Runner.run_sync()` / `asyncio.run()` calls.
 
 ## Error handling
 

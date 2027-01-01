@@ -96,6 +96,7 @@ class TestProviderModelResolution:
         chat_model = create_gmi_model("gmicloud/deepseek-ai/DeepSeek-V4-Pro", config=cfg)
         assert isinstance(chat_model, GMIChatCompletionsModel)
         assert chat_model.model == "deepseek-ai/DeepSeek-V4-Pro"
+        await chat_model.aclose()
 
     def test_provider_repr_does_not_leak_key(self) -> None:
         provider = GMICloudModelProvider(config=_make_config())

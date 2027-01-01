@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import codecs
+import dataclasses
 import inspect
-import json
-import time
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, cast
 
@@ -17,36 +16,24 @@ from agents.model_settings import ModelSettings
 from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.models.interface import Model, ModelTracing
 from agents.tool import Tool
-from agents.usage import Usage
-from openai.types.responses import (
-    Response,
-    ResponseCompletedEvent,
-    ResponseContentPartAddedEvent,
-    ResponseContentPartDoneEvent,
-    ResponseCreatedEvent,
-    ResponseOutputItemAddedEvent,
-    ResponseOutputItemDoneEvent,
-    ResponseOutputMessage,
-    ResponseOutputText,
-    ResponseTextDeltaEvent,
-    ResponseTextDoneEvent,
-    ResponseUsage,
-)
+from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 from openai.types.responses.response_prompt_param import ResponsePromptParam
-from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
-from ._config import GMICloudConfig, redact_credentials
+from ._config import GMICloudConfig, redact_credentials, validate_header_value
 from ._http import (
-    decode_strict_json,
+    _ManagedAsyncHTTPClient,
+    iter_sse_events_from_bytes,
     map_http_status_error,
     map_transport_error,
     read_bounded_error_body,
+    request_json_bounded,
 )
+from ._router_stream import _RouterStreamState, build_agents_usage
 from .exceptions import (
     GMICloudError,
+    GMIConfigError,
     GMIInvalidResponseError,
     GMIStreamError,
-    GMITransportError,
     GMIValidationError,
 )
 from .types import VALID_ROUTING_MODES, GMIRoutingMetadata, RoutingMode
@@ -54,6 +41,10 @@ from .types import VALID_ROUTING_MODES, GMIRoutingMetadata, RoutingMode
 RoutingMetadataCallback = Callable[[GMIRoutingMetadata], Awaitable[None] | None]
 
 _SUPPORTED_MESSAGE_ROLES = frozenset({"system", "developer", "user", "assistant"})
+_SUPPORTED_ROUTER_MODEL_SETTINGS = frozenset(
+    {"extra_body", "extra_headers", "timeout", "retry", "preserve_raw_usage"}
+)
+_RESERVED_EXTRA_HEADERS = frozenset({"authorization", "x-organization-id"})
 
 
 def _validate_mode(mode: str) -> RoutingMode:
@@ -158,6 +149,71 @@ def _build_messages(
     return messages
 
 
+def _resolve_router_model_settings(
+    model_settings: ModelSettings,
+    *,
+    default_timeout: float,
+) -> tuple[float, dict[str, str], dict[str, Any]]:
+    """Validate ModelSettings for /autoroute and return (timeout, extra_headers, extra_body)."""
+    unsupported = sorted(
+        f.name
+        for f in dataclasses.fields(model_settings)
+        if f.name not in _SUPPORTED_ROUTER_MODEL_SETTINGS
+        and getattr(model_settings, f.name) is not None
+    )
+    if unsupported:
+        joined = ", ".join(unsupported)
+        raise GMIValidationError(
+            f"GMI Router (/autoroute) does not support ModelSettings field(s): {joined}. "
+            "Pass custom router fields via ModelSettings(extra_body=...) or use a "
+            "GMI Inference Engine model via GMICloudModelProvider."
+        )
+
+    effective_timeout = default_timeout
+    raw_timeout = model_settings.timeout
+    if raw_timeout is not None:
+        if (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, (int, float))
+            or not math.isfinite(raw_timeout)
+            or raw_timeout <= 0
+        ):
+            raise GMIValidationError("ModelSettings.timeout must be a finite positive number.")
+        effective_timeout = float(raw_timeout)
+
+    extra_headers: dict[str, str] = {}
+    raw_headers = model_settings.extra_headers
+    if raw_headers is not None:
+        if not isinstance(raw_headers, Mapping):
+            raise GMIValidationError("ModelSettings.extra_headers must be a mapping.")
+        for raw_key, raw_val in raw_headers.items():
+            if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+                raise GMIValidationError(
+                    "ModelSettings.extra_headers keys and values must be strings."
+                )
+            try:
+                key = validate_header_value(raw_key, field_name="extra_headers key")
+                val = validate_header_value(raw_val, field_name=f"extra_headers[{key!r}]")
+            except GMIConfigError as exc:
+                raise GMIValidationError(str(exc)) from None
+            if key.lower() in _RESERVED_EXTRA_HEADERS:
+                raise GMIValidationError(
+                    f"ModelSettings.extra_headers cannot override reserved header {key!r}."
+                )
+            extra_headers[key] = val
+
+    extra_body: dict[str, Any] = {}
+    raw_extra_body = model_settings.extra_body
+    if raw_extra_body is not None:
+        if not isinstance(raw_extra_body, Mapping):
+            raise GMIValidationError("ModelSettings.extra_body must be a mapping.")
+        for key, val in raw_extra_body.items():
+            if key not in ("messages", "mode", "stream"):
+                extra_body[key] = val
+
+    return effective_timeout, extra_headers, extra_body
+
+
 def _extract_non_streaming_content_and_model(
     data: Any,
 ) -> tuple[str, str, Mapping[str, Any] | None]:
@@ -206,58 +262,6 @@ def _extract_non_streaming_content_and_model(
     return content, model_id, routing_map
 
 
-def _parse_usage_counts(payload: Any) -> tuple[int, int, int] | None:
-    if not isinstance(payload, Mapping):
-        return None
-    prompt = payload.get("prompt_tokens", payload.get("input_tokens"))
-    completion = payload.get("completion_tokens", payload.get("output_tokens"))
-    total = payload.get("total_tokens")
-
-    def _to_non_neg_int(val: Any) -> int | None:
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-            return val
-        return None
-
-    in_tok = _to_non_neg_int(prompt)
-    out_tok = _to_non_neg_int(completion)
-    tot_tok = _to_non_neg_int(total)
-    if in_tok is None and out_tok is None and tot_tok is None:
-        return None
-    resolved_in = in_tok or 0
-    resolved_out = out_tok or 0
-    resolved_tot = tot_tok if tot_tok is not None else resolved_in + resolved_out
-    return resolved_in, resolved_out, resolved_tot
-
-
-def _build_agents_usage(usage_payload: Any) -> Usage:
-    counts = _parse_usage_counts(usage_payload)
-    if counts is None:
-        return Usage(requests=1)
-    in_tok, out_tok, tot_tok = counts
-    return Usage(
-        requests=1,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        total_tokens=tot_tok,
-    )
-
-
-def _build_response_usage(usage_payload: Any) -> ResponseUsage | None:
-    counts = _parse_usage_counts(usage_payload)
-    if counts is None:
-        return None
-    in_tok, out_tok, tot_tok = counts
-    return ResponseUsage(
-        input_tokens=in_tok,
-        input_tokens_details=InputTokensDetails.model_validate(
-            {"cached_tokens": 0, "cache_write_tokens": 0}
-        ),
-        output_tokens=out_tok,
-        output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
-        total_tokens=tot_tok,
-    )
-
-
 class GMIRouterModel(Model):
     """OpenAI Agents SDK Model backed by GMI Router (`POST /autoroute`).
 
@@ -278,39 +282,29 @@ class GMIRouterModel(Model):
         timeout: float | None = None,
         http_client: httpx.AsyncClient | None = None,
         on_routing_metadata: RoutingMetadataCallback | None = None,
+        _http_manager: _ManagedAsyncHTTPClient | None = None,
+        _owns_http_manager: bool = True,
     ) -> None:
         self._mode: RoutingMode = _validate_mode(mode)
-        if config is not None:
-            if any(v is not None for v in (api_key, organization_id, router_base_url, timeout)):
-                self._config = GMICloudConfig(
-                    api_key=api_key if api_key is not None else config.api_key,
-                    organization_id=(
-                        organization_id
-                        if organization_id is not None
-                        else config.organization_id
-                    ),
-                    base_url=config.base_url,
-                    router_base_url=(
-                        router_base_url
-                        if router_base_url is not None
-                        else config.router_base_url
-                    ),
-                    timeout=timeout if timeout is not None else config.timeout,
-                    max_retries=config.max_retries,
-                )
-            else:
-                self._config = config
-        else:
-            self._config = GMICloudConfig.from_env(
-                api_key=api_key,
-                organization_id=organization_id,
-                router_base_url=router_base_url,
-                timeout=timeout,
-            )
+        self._config = GMICloudConfig.resolve(
+            config=config,
+            api_key=api_key,
+            organization_id=organization_id,
+            router_base_url=router_base_url,
+            timeout=timeout,
+        )
 
         self.model: str = f"autoroute:{self._mode}"
-        self._http_client: httpx.AsyncClient | None = http_client
-        self._owns_client: bool = http_client is None
+        if _http_manager is not None:
+            self._http_manager = _http_manager
+            self._owns_http_manager = _owns_http_manager
+        else:
+            self._http_manager = _ManagedAsyncHTTPClient(
+                timeout=self._config.timeout,
+                http_client=http_client,
+            )
+            self._owns_http_manager = self._http_manager.owns_client
+
         self._on_routing_metadata: RoutingMetadataCallback | None = on_routing_metadata
         self.last_routing_metadata: GMIRoutingMetadata | None = None
 
@@ -330,19 +324,12 @@ class GMIRouterModel(Model):
         return f"{self._config.router_base_url}/autoroute"
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(
-                timeout=self._config.timeout,
-                follow_redirects=False,
-            )
-            self._owns_client = True
-        return self._http_client
+        return self._http_manager.get_client()
 
     async def close(self) -> None:
         """Close the underlying HTTP client if owned by this model."""
-        if self._owns_client and self._http_client is not None:
-            await self._http_client.aclose()
-            self._http_client = None
+        if self._owns_http_manager:
+            await self._http_manager.aclose()
 
     async def aclose(self) -> None:
         """Alias for ``close()``."""
@@ -395,23 +382,44 @@ class GMIRouterModel(Model):
                 "(previous_response_id, conversation_id, or prompt)."
             )
 
-    def _build_request_body(
+    def _prepare_request(
         self,
         *,
-        messages: list[dict[str, str]],
-        stream: bool,
+        system_instructions: str | None,
+        input_data: str | list[TResponseInputItem],
         model_settings: ModelSettings,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        stream: bool,
+        accept: str,
+        tools: list[Tool],
+        output_schema: AgentOutputSchemaBase | None,
+        handoffs: list[Handoff],
+        previous_response_id: str | None,
+        conversation_id: str | None,
+        prompt: ResponsePromptParam | None,
+    ) -> tuple[dict[str, Any], dict[str, str], float]:
+        self._validate_request_features(
+            tools=tools,
+            output_schema=output_schema,
+            handoffs=handoffs,
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+            prompt=prompt,
+        )
+        effective_timeout, extra_headers, extra_body = _resolve_router_model_settings(
+            model_settings,
+            default_timeout=self._config.timeout,
+        )
+        messages = _build_messages(system_instructions, input_data)
+        body: dict[str, Any] = {
             "messages": messages,
             "mode": self._mode,
             "stream": stream,
+            **extra_body,
         }
-        if isinstance(model_settings.extra_body, Mapping):
-            for key, val in model_settings.extra_body.items():
-                if key not in ("messages", "mode", "stream"):
-                    payload[key] = val
-        return payload
+        headers = self._config.build_headers(include_auth=True)
+        headers["Accept"] = accept
+        headers.update(extra_headers)
+        return body, headers, effective_timeout
 
     async def _record_routing_metadata(self, metadata: GMIRoutingMetadata) -> None:
         self.last_routing_metadata = metadata
@@ -435,7 +443,12 @@ class GMIRouterModel(Model):
         prompt: ResponsePromptParam | None = None,
     ) -> ModelResponse:
         del tracing  # Router responses do not emit external OpenAI trace payloads directly.
-        self._validate_request_features(
+        body, headers, effective_timeout = self._prepare_request(
+            system_instructions=system_instructions,
+            input_data=input,
+            model_settings=model_settings,
+            stream=False,
+            accept="application/json",
             tools=tools,
             output_schema=output_schema,
             handoffs=handoffs,
@@ -443,48 +456,21 @@ class GMIRouterModel(Model):
             conversation_id=conversation_id,
             prompt=prompt,
         )
-        messages = _build_messages(system_instructions, input)
-        body = self._build_request_body(
-            messages=messages,
-            stream=False,
-            model_settings=model_settings,
+
+        parsed, resp_headers = await request_json_bounded(
+            self._get_client(),
+            "POST",
+            self.endpoint_url,
+            headers=headers,
+            timeout=effective_timeout,
+            secrets=self._config.secrets,
+            service="GMI Router",
+            context="GMI Router (/autoroute)",
+            json_body=body,
         )
-
-        client = self._get_client()
-        headers = self._config.build_headers(include_auth=True)
-        headers["Accept"] = "application/json"
-
-        try:
-            response = await client.post(
-                self.endpoint_url,
-                json=body,
-                headers=headers,
-                follow_redirects=False,
-                timeout=self._config.timeout,
-            )
-        except httpx.HTTPError as exc:
-            raise map_transport_error(
-                exc, secrets=self._config.secrets, service="GMI Router"
-            ) from None
-
-        if 300 <= response.status_code < 400:
-            raise GMITransportError(
-                f"GMI Router refused redirect (HTTP {response.status_code})."
-            ) from None
-
-        if response.status_code < 200 or response.status_code >= 300:
-            raise map_http_status_error(
-                response.status_code,
-                response.content,
-                headers=dict(response.headers),
-                secrets=self._config.secrets,
-                service="GMI Router",
-            ) from None
-
-        parsed = decode_strict_json(response.content, context="GMI Router (/autoroute)")
         content, model_id, routing_map = _extract_non_streaming_content_and_model(parsed)
 
-        header_rec_id = response.headers.get("x-recommendation-id")
+        header_rec_id = resp_headers.get("x-recommendation-id")
         metadata = GMIRoutingMetadata.from_payload(
             routing_map,
             fallback_model=model_id,
@@ -492,7 +478,7 @@ class GMIRouterModel(Model):
         )
         await self._record_routing_metadata(metadata)
 
-        usage = _build_agents_usage(parsed.get("usage"))
+        usage = build_agents_usage(parsed.get("usage"))
         output_msg = ResponseOutputMessage(
             id=FAKE_RESPONSES_ID,
             content=[
@@ -506,7 +492,12 @@ class GMIRouterModel(Model):
             status="completed",
             type="message",
         )
-        request_id = response.headers.get("x-request-id") or metadata.recommendation_id
+        raw_request_id = resp_headers.get("x-request-id") or metadata.recommendation_id
+        request_id = (
+            redact_credentials(raw_request_id, secrets=self._config.secrets)
+            if raw_request_id is not None
+            else None
+        )
         return ModelResponse(
             output=[output_msg],
             usage=usage,
@@ -529,7 +520,12 @@ class GMIRouterModel(Model):
         prompt: ResponsePromptParam | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
         del tracing
-        self._validate_request_features(
+        body, headers, effective_timeout = self._prepare_request(
+            system_instructions=system_instructions,
+            input_data=input,
+            model_settings=model_settings,
+            stream=True,
+            accept="text/event-stream",
             tools=tools,
             output_schema=output_schema,
             handoffs=handoffs,
@@ -537,17 +533,8 @@ class GMIRouterModel(Model):
             conversation_id=conversation_id,
             prompt=prompt,
         )
-        messages = _build_messages(system_instructions, input)
-        body = self._build_request_body(
-            messages=messages,
-            stream=True,
-            model_settings=model_settings,
-        )
 
         client = self._get_client()
-        headers = self._config.build_headers(include_auth=True)
-        headers["Accept"] = "text/event-stream"
-
         try:
             stream_ctx = client.stream(
                 "POST",
@@ -555,7 +542,7 @@ class GMIRouterModel(Model):
                 json=body,
                 headers=headers,
                 follow_redirects=False,
-                timeout=self._config.timeout,
+                timeout=effective_timeout,
             )
             response = await stream_ctx.__aenter__()
         except httpx.HTTPError as exc:
@@ -565,8 +552,12 @@ class GMIRouterModel(Model):
 
         try:
             if 300 <= response.status_code < 400:
-                raise GMITransportError(
-                    f"GMI Router refused redirect (HTTP {response.status_code})."
+                raise map_http_status_error(
+                    response.status_code,
+                    b"",
+                    headers=dict(response.headers),
+                    secrets=self._config.secrets,
+                    service="GMI Router",
                 ) from None
 
             if response.status_code < 200 or response.status_code >= 300:
@@ -579,319 +570,57 @@ class GMIRouterModel(Model):
                     service="GMI Router",
                 ) from None
 
-            header_rec_id = response.headers.get("x-recommendation-id")
-            created_at = time.time()
-            seq = 0
-
-            def next_seq() -> int:
-                nonlocal seq
-                current = seq
-                seq += 1
-                return current
-
-            started = False
-            saw_done = False
-            saw_finish_reason = False
-            saw_metadata = False
-            reported_model: str | None = None
-            usage_payload: Any = None
-            text_chunks: list[str] = []
-
-            base_response = Response(
-                id=FAKE_RESPONSES_ID,
-                created_at=created_at,
-                model=self.model,
-                object="response",
-                output=[],
-                parallel_tool_calls=False,
-                tool_choice="auto",
-                tools=[],
-                top_p=model_settings.top_p,
-                temperature=model_settings.temperature,
-                reasoning=model_settings.reasoning,
+            state = _RouterStreamState(
+                model_label=self.model,
+                header_rec_id=response.headers.get("x-recommendation-id"),
+                secrets=self._config.secrets,
             )
 
-            async def _ensure_started() -> list[TResponseStreamEvent]:
-                nonlocal started
-                if started:
-                    return []
-                started = True
-                in_progress_msg = ResponseOutputMessage(
-                    id=FAKE_RESPONSES_ID,
-                    content=[],
-                    role="assistant",
-                    status="in_progress",
-                    type="message",
-                )
-                return [
-                    ResponseCreatedEvent(
-                        response=base_response,
-                        sequence_number=next_seq(),
-                        type="response.created",
-                    ),
-                    ResponseOutputItemAddedEvent(
-                        item=in_progress_msg,
-                        output_index=0,
-                        sequence_number=next_seq(),
-                        type="response.output_item.added",
-                    ),
-                    ResponseContentPartAddedEvent(
-                        content_index=0,
-                        item_id=FAKE_RESPONSES_ID,
-                        output_index=0,
-                        part=ResponseOutputText(
-                            annotations=[],
-                            text="",
-                            type="output_text",
-                        ),
-                        sequence_number=next_seq(),
-                        type="response.content_part.added",
-                    ),
-                ]
-
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
-            line_buffer = ""
-            current_event: str | None = None
-            data_lines: list[str] = []
-
-            async def _process_sse_event(
-                event_name: str | None, data_str: str
-            ) -> list[TResponseStreamEvent]:
-                nonlocal saw_done, saw_finish_reason, saw_metadata
-                nonlocal reported_model, usage_payload
-
-                stripped = data_str.strip()
-                if not stripped:
-                    return []
-                if stripped == "[DONE]":
-                    saw_done = True
-                    return []
-
-                if event_name == "error":
-                    safe_err = redact_credentials(stripped[:512], secrets=self._config.secrets)
-                    raise GMIStreamError(f"GMI Router stream error: {safe_err}") from None
-
+            sse_iter = iter_sse_events_from_bytes(
+                response.aiter_bytes(),
+                context="GMI Router stream",
+            )
+            while True:
                 try:
-                    frame = json.loads(stripped)
-                except json.JSONDecodeError:
+                    event_name, data_str = await sse_iter.__anext__()
+                except StopAsyncIteration:
+                    break
+                except GMICloudError:
+                    raise
+                except httpx.HTTPError as exc:
+                    safe_msg = redact_credentials(
+                        str(exc).strip(), secrets=self._config.secrets
+                    )
+                    exc_name = type(exc).__name__
+                    detail = f": {safe_msg}" if safe_msg else "."
                     raise GMIStreamError(
-                        "GMI Router stream emitted malformed JSON frame."
+                        f"GMI Router stream interrupted ({exc_name}){detail}"
                     ) from None
 
-                if not isinstance(frame, Mapping):
-                    raise GMIStreamError(
-                        "GMI Router stream emitted a non-object JSON frame."
-                    ) from None
+                events, notify_meta = state.process_sse_event(event_name, data_str)
+                if notify_meta is not None:
+                    await self._record_routing_metadata(notify_meta)
+                for ev in events:
+                    yield ev
+                if state.saw_done:
+                    break
 
-                if frame.get("error") is not None:
-                    err_obj = frame["error"]
-                    if isinstance(err_obj, Mapping) and isinstance(err_obj.get("message"), str):
-                        err_text = str(err_obj["message"])
-                    else:
-                        err_text = str(err_obj)
-                    safe_err = redact_credentials(
-                        err_text.strip()[:512], secrets=self._config.secrets
-                    )
-                    raise GMIStreamError(f"GMI Router stream error: {safe_err}") from None
-
-                frame_model = frame.get("model")
-                if isinstance(frame_model, str) and frame_model.strip():
-                    reported_model = frame_model.strip()
-
-                if frame.get("usage") is not None:
-                    usage_payload = frame["usage"]
-
-                # Handle routing_metadata either as a dedicated SSE event or embedded object.
-                routing_payload: Mapping[str, Any] | None = None
-                if event_name == "routing_metadata":
-                    nested = frame.get("routing_metadata")
-                    routing_payload = nested if isinstance(nested, Mapping) else frame
-                elif isinstance(frame.get("routing_metadata"), Mapping):
-                    routing_payload = frame["routing_metadata"]
-
-                if routing_payload is not None:
-                    metadata = GMIRoutingMetadata.from_payload(
-                        routing_payload,
-                        fallback_model=reported_model,
-                        header_recommendation_id=header_rec_id,
-                    )
-                    if metadata.selected_model is not None:
-                        reported_model = metadata.selected_model
-                    saw_metadata = True
-                    await self._record_routing_metadata(metadata)
-
-                delta_text: str | None = None
-                choices = frame.get("choices")
-                if isinstance(choices, list) and choices:
-                    first = choices[0]
-                    if isinstance(first, Mapping):
-                        if first.get("finish_reason") is not None:
-                            saw_finish_reason = True
-                        delta = first.get("delta")
-                        if isinstance(delta, Mapping) and isinstance(delta.get("content"), str):
-                            delta_text = delta["content"]
-                elif isinstance(frame.get("delta"), Mapping):
-                    delta = frame["delta"]
-                    if isinstance(delta.get("content"), str):
-                        delta_text = delta["content"]
-                elif isinstance(frame.get("message"), Mapping):
-                    msg = frame["message"]
-                    if isinstance(msg.get("content"), str):
-                        delta_text = msg["content"]
-
-                out_events: list[TResponseStreamEvent] = []
-                if delta_text:
-                    out_events.extend(await _ensure_started())
-                    text_chunks.append(delta_text)
-                    out_events.append(
-                        ResponseTextDeltaEvent(
-                            content_index=0,
-                            delta=delta_text,
-                            item_id=FAKE_RESPONSES_ID,
-                            logprobs=[],
-                            output_index=0,
-                            sequence_number=next_seq(),
-                            type="response.output_text.delta",
-                        )
-                    )
-                return out_events
-
-            try:
-                async for raw_chunk in response.aiter_bytes():
-                    if not raw_chunk:
-                        continue
-                    try:
-                        decoded = decoder.decode(raw_chunk, final=False)
-                    except UnicodeDecodeError:
-                        raise GMIInvalidResponseError(
-                            "GMI Router stream emitted invalid UTF-8 bytes."
-                        ) from None
-
-                    line_buffer += decoded
-                    while "\n" in line_buffer:
-                        raw_line, line_buffer = line_buffer.split("\n", 1)
-                        line = raw_line.rstrip("\r")
-                        if not line:
-                            if data_lines:
-                                events = await _process_sse_event(
-                                    current_event, "\n".join(data_lines)
-                                )
-                                current_event = None
-                                data_lines = []
-                                for ev in events:
-                                    yield ev
-                                if saw_done:
-                                    break
-                            else:
-                                current_event = None
-                        elif line.startswith(":"):
-                            continue
-                        elif line.startswith("event:"):
-                            current_event = line[6:].strip() or None
-                        elif line.startswith("data:"):
-                            data_lines.append(line[5:].lstrip(" "))
-                    if saw_done:
-                        break
-
-                if not saw_done:
-                    try:
-                        tail = decoder.decode(b"", final=True)
-                    except UnicodeDecodeError:
-                        raise GMIInvalidResponseError(
-                            "GMI Router stream ended with incomplete UTF-8 bytes."
-                        ) from None
-                    line_buffer += tail
-                    if line_buffer:
-                        for raw_line in line_buffer.splitlines():
-                            line = raw_line.rstrip("\r")
-                            if line.startswith("event:"):
-                                current_event = line[6:].strip() or None
-                            elif line.startswith("data:"):
-                                data_lines.append(line[5:].lstrip(" "))
-                    if data_lines:
-                        events = await _process_sse_event(current_event, "\n".join(data_lines))
-                        for ev in events:
-                            yield ev
-            except GMICloudError:
-                raise
-            except httpx.HTTPError as exc:
-                safe_msg = redact_credentials(str(exc).strip(), secrets=self._config.secrets)
-                exc_name = type(exc).__name__
-                detail = f": {safe_msg}" if safe_msg else "."
-                raise GMIStreamError(
-                    f"GMI Router stream interrupted ({exc_name}){detail}"
-                ) from None
-
-            if not saw_done and not saw_finish_reason:
+            if not state.saw_done and not state.saw_finish_reason:
                 raise GMIStreamError(
                     "GMI Router stream ended before receiving [DONE] or a finish_reason."
                 )
 
-            full_text = "".join(text_chunks)
-            if not full_text and not reported_model:
+            full_text = "".join(state.text_chunks)
+            if not full_text and not state.reported_model:
                 raise GMIInvalidResponseError(
                     "GMI Router stream completed without content or model metadata."
                 )
 
-            if not saw_metadata and (reported_model is not None or header_rec_id is not None):
-                fallback_meta = GMIRoutingMetadata.from_payload(
-                    None,
-                    fallback_model=reported_model,
-                    header_recommendation_id=header_rec_id,
-                )
+            fallback_meta = state.build_fallback_metadata()
+            if fallback_meta is not None:
                 await self._record_routing_metadata(fallback_meta)
 
-            for ev in await _ensure_started():
+            for ev in state.build_completion_events():
                 yield ev
-
-            completed_part = ResponseOutputText(
-                annotations=[],
-                text=full_text,
-                type="output_text",
-            )
-            completed_msg = ResponseOutputMessage(
-                id=FAKE_RESPONSES_ID,
-                content=[completed_part],
-                role="assistant",
-                status="completed",
-                type="message",
-            )
-
-            yield ResponseTextDoneEvent(
-                content_index=0,
-                item_id=FAKE_RESPONSES_ID,
-                logprobs=[],
-                output_index=0,
-                sequence_number=next_seq(),
-                text=full_text,
-                type="response.output_text.done",
-            )
-            yield ResponseContentPartDoneEvent(
-                content_index=0,
-                item_id=FAKE_RESPONSES_ID,
-                output_index=0,
-                part=completed_part,
-                sequence_number=next_seq(),
-                type="response.content_part.done",
-            )
-            yield ResponseOutputItemDoneEvent(
-                item=completed_msg,
-                output_index=0,
-                sequence_number=next_seq(),
-                type="response.output_item.done",
-            )
-
-            final_response = base_response.model_copy(
-                update={
-                    "model": reported_model or self.model,
-                    "output": [completed_msg],
-                    "usage": _build_response_usage(usage_payload),
-                }
-            )
-            yield ResponseCompletedEvent(
-                response=final_response,
-                sequence_number=next_seq(),
-                type="response.completed",
-            )
         finally:
             await stream_ctx.__aexit__(None, None, None)

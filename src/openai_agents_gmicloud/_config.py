@@ -209,6 +209,54 @@ class GMICloudConfig:
             max_retries=DEFAULT_MAX_RETRIES if max_retries is None else max_retries,
         )
 
+    @classmethod
+    def resolve(
+        cls,
+        *,
+        config: GMICloudConfig | None = None,
+        api_key: str | None = None,
+        organization_id: str | None = None,
+        base_url: str | None = None,
+        router_base_url: str | None = None,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> GMICloudConfig:
+        """Resolve an existing config with optional overrides, or build from env."""
+        if config is None:
+            return cls.from_env(
+                api_key=api_key,
+                organization_id=organization_id,
+                base_url=base_url,
+                router_base_url=router_base_url,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+
+        if any(
+            v is not None
+            for v in (
+                api_key,
+                organization_id,
+                base_url,
+                router_base_url,
+                timeout,
+                max_retries,
+            )
+        ):
+            return cls(
+                api_key=api_key if api_key is not None else config.api_key,
+                organization_id=(
+                    organization_id if organization_id is not None else config.organization_id
+                ),
+                base_url=base_url if base_url is not None else config.base_url,
+                router_base_url=(
+                    router_base_url if router_base_url is not None else config.router_base_url
+                ),
+                timeout=timeout if timeout is not None else config.timeout,
+                max_retries=max_retries if max_retries is not None else config.max_retries,
+            )
+        return config
+
     @property
     def secrets(self) -> tuple[str, ...]:
         """Return sensitive header values for credential redaction."""

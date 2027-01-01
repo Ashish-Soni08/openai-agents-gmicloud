@@ -37,10 +37,10 @@ jobs:
       - name: Check distributions with twine
         run: twine check --strict dist/*
 
-      - name: Verify tag matches package version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify package version consistency and tag match
         run: |
           python - <<'PY'
+          import ast
           import os
           import tomllib
           from pathlib import Path
@@ -48,11 +48,38 @@ jobs:
           with Path("pyproject.toml").open("rb") as f:
               version = tomllib.load(f)["project"]["version"]
 
-          tag = os.environ["GITHUB_REF_NAME"]
-          expected_tag = f"v{version}"
-          if tag != expected_tag:
-              raise SystemExit(f"Tag {tag!r} does not match pyproject.toml version {expected_tag!r}")
-          print(f"Verified tag {tag} matches pyproject.toml version {version}")
+          init_path = Path("src/openai_agents_gmicloud/__init__.py")
+          tree = ast.parse(init_path.read_text(encoding="utf-8"))
+          init_version = None
+          for node in tree.body:
+              if (
+                  isinstance(node, ast.Assign)
+                  and len(node.targets) == 1
+                  and isinstance(node.targets[0], ast.Name)
+                  and node.targets[0].id == "__version__"
+                  and isinstance(node.value, ast.Constant)
+                  and isinstance(node.value.value, str)
+              ):
+                  init_version = node.value.value
+                  break
+
+          if init_version != version:
+              raise SystemExit(
+                  f"__version__ ({init_version!r}) in {init_path} does not match "
+                  f"pyproject.toml version ({version!r})"
+              )
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag = os.environ["GITHUB_REF_NAME"]
+              expected_tag = f"v{version}"
+              if tag != expected_tag:
+                  raise SystemExit(
+                      f"Tag {tag!r} does not match pyproject.toml version {expected_tag!r}"
+                  )
+              print(f"Verified tag {tag} matches pyproject.toml and __version__ ({version})")
+          else:
+              print(f"Verified pyproject.toml and __version__ match ({version})")
           PY
 
       - name: Upload distribution artifacts

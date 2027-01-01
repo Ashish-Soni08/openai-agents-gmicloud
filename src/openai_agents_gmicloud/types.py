@@ -85,6 +85,33 @@ class GMIRoutingMetadata:
             raw=data,
         )
 
+    def merge(self, other: GMIRoutingMetadata) -> GMIRoutingMetadata:
+        """Merge a later partial metadata frame without discarding earlier fields."""
+        merged_raw = dict(self.raw)
+        for key, value in other.raw.items():
+            if value is not None:
+                merged_raw[key] = value
+        return GMIRoutingMetadata(
+            selected_model=other.selected_model or self.selected_model,
+            task_type=other.task_type or self.task_type,
+            selected_mode=other.selected_mode or self.selected_mode,
+            fallback_models=other.fallback_models or self.fallback_models,
+            recommendation_id=other.recommendation_id or self.recommendation_id,
+            raw=merged_raw,
+        )
+
+    def semantic_key(
+        self,
+    ) -> tuple[str | None, str | None, str | None, tuple[str, ...], str | None]:
+        """Return the tuple of normalized routing fields for deduplicating callbacks."""
+        return (
+            self.selected_model,
+            self.task_type,
+            self.selected_mode,
+            self.fallback_models,
+            self.recommendation_id,
+        )
+
 
 @dataclass(frozen=True)
 class GMIModelInfo:
